@@ -5,3 +5,4 @@ __pycache__/
 *.jsonl.bak
 /tmp/
 /.chat-stamp-once
+/.orca/
