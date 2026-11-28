@@ -2,10 +2,14 @@
   "manifestVersion": 2,
   "id": "chatstamp",
   "name": "ChatStamp",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "Orca 里各个代理的会话结束时，把标题收成 MMDD｜类型｜主题。",
   "license": "MIT",
   "repository": "https://github.com/iosrxwy/ChatStamp",
+  "cover": {
+    "path": "images/cover.png",
+    "alt": "整理后的会话列表，标题为 MMDD｜类型｜主题"
+  },
   "engines": { "orca": ">=1.4.279" },
   "execution": "trusted-worker",
   "pluginApi": 1,
