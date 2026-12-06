@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "chatstamp",
   "name": "ChatStamp",
-  "version": "1.8.1",
-  "description": "Orca 里各个代理的会话结束时，把标题收成 MMDD｜类型｜主题。",
+  "version": "1.8.2",
+  "description": "Orca 里各个代理的会话，把标题收成 MMDD｜类型｜主题。Antigravity 停在 working 时也会按对话内容改名。",
   "license": "MIT",
   "repository": "https://github.com/iosrxwy/ChatStamp",
   "cover": {

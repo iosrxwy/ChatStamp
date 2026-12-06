@@ -19,8 +19,14 @@ TYPES_EN = ("feat", "design", "fix", "perf", "release", "explore", "docs", "rese
 _TYPE_ALT = "|".join(TYPES_ZH + TYPES_EN)
 TITLE_RE = re.compile(rf"^(\d{{4}})\s*[|｜]\s*({_TYPE_ALT})\s*[|｜]\s*(.+)$")
 GENERIC_RE = re.compile(
-    r"^(grok|codex|claude|gemini|copilot|cursor|opencode|terminal(?:\s+\d+)?|"
+    r"^(grok|codex|claude|gemini|copilot|cursor|opencode|antigravity|terminal(?:\s+\d+)?|"
     r"new chat|new conversation|untitled)(\s+chat)?$",
+    re.I,
+)
+# Host placeholder plus the live tool line: "Antigravity Chat - execute: rg ..."
+HOST_TITLE_RE = re.compile(
+    r"^(?:antigravity|grok|codex|claude|gemini|copilot|cursor|opencode)"
+    r"(?:\s+chat)?(?:\s*[-–—].*)?$",
     re.I,
 )
 _UNCLEAR_EXACT = frozenset(("todo", "test", "asdf", "foo", "bar", "tmp", "untitled", "chat"))
@@ -84,7 +90,7 @@ def looks_like_prompt(text: str) -> bool:
 
 def title_is_clear(title: str) -> bool:
     text = (title or "").strip()
-    if not text or GENERIC_RE.match(text):
+    if not text or GENERIC_RE.match(text) or HOST_TITLE_RE.match(text):
         return False
     if TITLE_RE.match(text):
         return True
@@ -100,7 +106,7 @@ def title_is_clear(title: str) -> bool:
 
 def guess_type(text: str, locale: str) -> str:
     rules = (
-        ("修复", "fix", ("修复", "闪退", "崩溃", "报错", "bug", "crash", "fix")),
+        ("修复", "fix", ("修复", "闪退", "崩溃", "报错", "失效", "无法", "卡死", "bug", "crash", "fix")),
         ("优化", "perf", ("优化", "卡顿", "性能", "perf", "slow", "lag")),
         ("发布", "release", ("发布", "打包", "上传", "release")),
         ("设计", "design", ("设计", "圆角", "布局", "配色", "design", "layout")),
@@ -138,17 +144,70 @@ def clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def condense(text: str, locale: str) -> str:
+_NAV = frozenset(("常用功能", "设置", "首页", "消息", "发现", "通讯录"))
+_LEAD = re.compile(r"^(?:有用户|帮我|请|麻烦|我们的|你)\s*")
+_KEY = re.compile(r"失效|闪退|崩溃|无法|报错|卡死")
+_NOISE = re.compile(
+    r"^(?:回复我ok|ok|检查下|看看是不是有问题|修复下这个问题|是不是搞错了|开始着手优化吧)$",
+    re.I,
+)
+
+
+def _clauses(text: str) -> list[str]:
+    text = clean_text(text)
+    lines: list[str] = []
+    for line in text.split("\n"):
+        if re.search(r"SCRATCH=|/Users/|execute:", line):
+            continue
+        line = re.sub(r"orcaTabId:\s*\S+|tabKind:\s*\S+|orcaSessionId:\s*\S+|\[MCP\]\S*", " ", line, flags=re.I)
+        lines.append(line)
+    blob = re.sub(r"\b(?:WCRefinePro|WCRefine|WeChat)\b", " ", " ".join(lines), flags=re.I)
+    out: list[str] = []
+    for part in re.split(r"[？?。！!，,；;\n]", blob):
+        part = _LEAD.sub("", part.strip(" \t-—:："))
+        part = re.sub(r"\s+", "", part) if topic_has_cjk(part) else part.strip()
+        if not part or part in _NAV or _NOISE.match(part):
+            continue
+        out.append(part)
+    return out
+
+
+def _topic_zh(text: str, assistant: str) -> str:
+    clauses = _clauses(text)
+    blob = "".join(clauses)
+    missed = re.search(r"无法([\u4e00-\u9fff]{2,8})", blob)
+    if missed:
+        thing = re.sub(r"[了的吧呢啊]+$", "", missed.group(1))
+        if "无后台" in blob and thing.startswith("分享"):
+            thing = "无后台" + thing
+        topic = thing[:16].rstrip()
+    else:
+        keyed_at = next((i for i, clause in enumerate(clauses) if _KEY.search(clause)), -1)
+        if keyed_at >= 0:
+            prior = [clause for clause in clauses[:keyed_at] if 2 <= len(clause) <= 12]
+            if prior and "失效" in clauses[keyed_at]:
+                noun = re.sub(r"(操作|功能|问题)$", "", prior[0])
+                topic = (noun + "失效")[:16].rstrip()
+            else:
+                topic = clauses[keyed_at][:16].rstrip()
+        elif clauses:
+            topic = clauses[0][:16].rstrip()
+        else:
+            topic = ""
+    if topic and "长安" in topic and "长按" in (assistant or ""):
+        topic = topic.replace("长安", "长按")
+    return topic
+
+
+def condense(text: str, locale: str, assistant: str = "") -> str:
     text = clean_text(text)
     if not text:
         return ""
-    clause = re.split(r"[？?。！!\n，,；;]", text, maxsplit=1)[0].strip(" \t-—:：")
     if locale == "zh":
-        clause = clause[:18].rstrip()
-    else:
-        words = re.findall(r"[A-Za-z0-9][\w.+-]*", clause)
-        clause = " ".join(words[:6])
-    return clause.strip()
+        return _topic_zh(text, assistant)
+    clause = re.split(r"[？?。！!\n，,；;]", text, maxsplit=1)[0].strip(" \t-—:：")
+    words = re.findall(r"[A-Za-z0-9][\w.+-]*", clause)
+    return " ".join(words[:6]).strip()
 
 
 def build(day: str, locale: str, typ: str, topic: str) -> str | None:
@@ -177,11 +236,20 @@ def propose(payload: dict, cfg: dict | None = None) -> dict:
             return {"title": built, "reason": "wrapped"}
     user = payload.get("user") or ""
     assistant = payload.get("assistant") or ""
-    if not user and not assistant:
+    linked = (payload.get("linkedTitle") or "").strip()
+    if not user and not assistant and not linked:
         return {"title": None, "reason": "need-body"}
     blob = f"{user}\n{assistant}\n{title}"
-    topic = condense(user, locale) or condense(assistant, locale)
+    topic = condense(user, locale, assistant) or condense(assistant, locale)
+    if (not topic or not title_is_clear(topic)) and linked:
+        match = TITLE_RE.match(linked)
+        if match and title_is_clear(match.group(3).strip()):
+            topic = match.group(3).strip()
+            if user:
+                blob = f"{user}\n{blob}"
     if not topic or not title_is_clear(topic):
+        if not user and not assistant:
+            return {"title": None, "reason": "need-body"}
         return {"title": None, "reason": "unclear"}
     built = build(day, locale, guess_type(blob, locale), topic)
     if not built:

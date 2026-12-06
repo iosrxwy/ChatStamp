@@ -81,17 +81,55 @@ async function terminalHandle(paneKey: string): Promise<string | null> {
   return null
 }
 
+const PING_RE = /^(?:ok|回复我\s*ok)$/i
+
+function pickUser(texts: string[]): string {
+  const real = texts.map((text) => text.trim()).filter((text) => text && !PING_RE.test(text))
+  return real[0] || texts.find((text) => text.trim()) || ''
+}
+
 async function transcript(sessionId: string): Promise<{ user: string; assistant: string }> {
-  const proc = await run('orca', ['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '40', '--json'])
+  const proc = await run('orca', ['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json'])
   const result = parseResult<{ entries?: { kind?: string; role?: string; text?: string }[] }>(proc.stdout)
-  let user = ''
+  const users: string[] = []
   let assistant = ''
   for (const entry of result?.entries ?? []) {
     if (entry.kind !== 'message' || !entry.text) continue
-    if (entry.role === 'user' && !user) user = entry.text
+    if (entry.role === 'user') users.push(entry.text)
     if (entry.role === 'assistant') assistant = entry.text
   }
+  let user = pickUser(users)
+  if (!user) user = pickUser(await openingUsers(sessionId))
   return { user, assistant }
+}
+
+async function openingUsers(sessionId: string): Promise<string[]> {
+  const db = path.join(homedir(), 'Library', 'Application Support', 'orca', 'agent-session-domain.db')
+  const script = [
+    'import json,sqlite3,sys',
+    'sid, db = sys.argv[1], sys.argv[2]',
+    'con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)',
+    'rows = con.execute("SELECT payload_json FROM journal_items WHERE session_id=? AND kind=\'message\' AND message_role=\'user\' ORDER BY ordinal LIMIT 6", (sid,))',
+    'out = []',
+    'for (payload,) in rows:',
+    '    for block in (json.loads(payload).get("body") or {}).get("blocks") or []:',
+    '        if isinstance(block, dict) and block.get("text"): out.append(block["text"])',
+    'print(json.dumps(out, ensure_ascii=False))',
+  ].join('\n')
+  const proc = await run('python3', ['-c', script, sessionId, db])
+  if (proc.code !== 0) return []
+  try {
+    const data = JSON.parse(proc.stdout) as unknown
+    return Array.isArray(data) ? data.filter((item) => typeof item === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+function linkedSessionId(user: string, selfId: string): string | null {
+  const match = user.match(/orcaSessionId:\s*([0-9a-fA-F-]{36})/)
+  if (!match || match[1] === selfId) return null
+  return match[1]
 }
 
 type Proposal = { title: string | null; reason: string }
@@ -116,7 +154,13 @@ function saveStamp(id: string, title: string): void {
   writeFileSync(STAMPS, JSON.stringify(stamps))
 }
 
-async function propose(input: { title: string; user: string; assistant: string; atMs: number }): Promise<Proposal> {
+async function propose(input: {
+  title: string
+  user: string
+  assistant: string
+  atMs: number
+  linkedTitle?: string
+}): Promise<Proposal> {
   const proc = await run('python3', [TITLE_PY], JSON.stringify(input))
   if (proc.code !== 0) return { title: null, reason: 'error' }
   try {
@@ -150,6 +194,8 @@ async function stampRow(orca: OrcaWorkerApi, row: AgentRow): Promise<boolean> {
   try {
     const title = (row.title || '').trim()
     const atMs = row.updatedAt || Date.now()
+    // Antigravity keeps the turn in `working` after the reply, so `done` never arrives.
+    if (row.state === 'working' && row.agent !== 'antigravity') return false
     const remembered = loadStamps()[id]
     let decision = await propose({ title, user: '', assistant: '', atMs })
     if (decision.reason === 'formatted') return false
@@ -159,7 +205,19 @@ async function stampRow(orca: OrcaWorkerApi, row: AgentRow): Promise<boolean> {
     if (!next) {
       const body = await transcript(id)
       if (!body.user && !body.assistant) return false
-      decision = await propose({ title, user: body.user, assistant: body.assistant, atMs })
+      const link = linkedSessionId(body.user, id)
+      let linkedTitle = ''
+      if (link) {
+        const linked = (await agentRows(false)).find((item) => item.orcaSessionId === link)
+        linkedTitle = (linked?.title || '').trim()
+      }
+      decision = await propose({
+        title,
+        user: body.user,
+        assistant: body.assistant,
+        atMs,
+        linkedTitle,
+      })
       next = decision.title
     }
     if (!next || next === title) return false
@@ -198,7 +256,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.events.on('agent.status.changed', (event: PluginEvents['agent.status.changed']) => {
     const state = event.mainAgent?.state ?? event.state
     const outcome = event.mainAgent?.outcome
-    if (state !== 'done') return
+    if (state !== 'done' && state !== 'working') return
     if (outcome === 'cancellation' || outcome === 'superseded') return
     const key = event.paneKey
     const prev = pending.get(key)

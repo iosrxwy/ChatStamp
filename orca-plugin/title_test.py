@@ -58,6 +58,45 @@ class ProposeTest(unittest.TestCase):
         )
         self.assertIsNone(got["title"])
 
+    def test_host_tool_line_is_not_a_title(self) -> None:
+        got = title.propose(
+            {
+                "title": 'Antigravity Chat - execute: SCRATCH="/Users/junlin/.gemini"',
+                "user": "常用功能，底栏长安操作，有用户81版本中这些操作失效了，你检查下。看看是不是有问题",
+                "assistant": "已补齐新底栏的底栏长按适配。",
+                "atMs": 1764288000000,
+            },
+            self.cfg(),
+        )
+        self.assertEqual(got["reason"], "from-body")
+        self.assertIn("｜修复｜底栏长按失效", got["title"])
+
+    def test_share_jump_uses_the_feature_not_the_tool(self) -> None:
+        got = title.propose(
+            {
+                "title": "Antigravity Chat - Antigravity",
+                "user": "看下我的WCRefinePro它负责无后台分享、无后台消息详情，有用户反馈注入了也无法分享跳转了",
+                "assistant": "分享跳转的核心 Hook 仍在 Pro 里，最新包有栈溢出崩溃。",
+                "atMs": 1764288000000,
+            },
+            self.cfg(),
+        )
+        self.assertIn("｜修复｜无后台分享跳转", got["title"])
+
+    def test_pointer_reuses_the_linked_topic(self) -> None:
+        got = title.propose(
+            {
+                "title": "Antigravity Chat",
+                "user": "orcaSessionId: 93a8045a-5f69-4cd8-a626-8b0a2612b549 修复下这个问题",
+                "assistant": "",
+                "linkedTitle": "1206｜探索｜通讯录描边点击卡死",
+                "atMs": 1764288000000,
+            },
+            self.cfg(),
+        )
+        self.assertEqual(got["reason"], "from-body")
+        self.assertIn("｜修复｜通讯录描边点击卡死", got["title"])
+
     def test_english_locale_wraps_a_short_topic(self) -> None:
         got = title.propose(
             {"title": "Fix login crash", "atMs": 1764288000000},
