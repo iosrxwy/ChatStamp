@@ -1,15 +1,24 @@
 // Orca transpiles this file on load. Titles come from orca-plugin/title.py.
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { PluginEvents } from 'orca/host'
+import {
+  OPENING_USER_SQL,
+  STAMPS_KEY,
+  parseStamps,
+  rememberStamp,
+  sessionDbPath,
+  sqliteReadOnlyUri,
+} from './host-files.mts'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const TITLE_PY = path.join(ROOT, 'title.py')
-const STAMPS = path.join(homedir(), '.config', 'chat-stamp', 'orca-plugin-stamps.json')
+// 1.8.2 wrote here. Migrated into storage:own on the next save, then deleted.
+const LEGACY_STAMPS = path.join(homedir(), '.config', 'chat-stamp', 'orca-plugin-stamps.json')
 const DELAY_MS = 4000
 const MAX_STAMP = 40
 
@@ -104,19 +113,22 @@ async function transcript(sessionId: string): Promise<{ user: string; assistant:
 }
 
 async function openingUsers(sessionId: string): Promise<string[]> {
-  const db = path.join(homedir(), 'Library', 'Application Support', 'orca', 'agent-session-domain.db')
+  // Fallback only. `orca agent read` is newest-100, so a long chat's first user
+  // lines are not in it. Read-only; remove once a CLI or Host API returns them.
+  const db = sessionDbPath(process.env, process.platform, homedir())
+  if (!db) return []
   const script = [
-    'import json,sqlite3,sys',
-    'sid, db = sys.argv[1], sys.argv[2]',
-    'con = sqlite3.connect("file:%s?mode=ro" % db, uri=True)',
-    'rows = con.execute("SELECT payload_json FROM journal_items WHERE session_id=? AND kind=\'message\' AND message_role=\'user\' ORDER BY ordinal LIMIT 6", (sid,))',
+    'import json, sqlite3, sys',
+    'sid, uri = sys.argv[1], sys.argv[2]',
+    'con = sqlite3.connect(uri, uri=True, timeout=2)',
+    `rows = con.execute(${JSON.stringify(OPENING_USER_SQL)}, (sid,))`,
     'out = []',
     'for (payload,) in rows:',
     '    for block in (json.loads(payload).get("body") or {}).get("blocks") or []:',
     '        if isinstance(block, dict) and block.get("text"): out.append(block["text"])',
     'print(json.dumps(out, ensure_ascii=False))',
   ].join('\n')
-  const proc = await run('python3', ['-c', script, sessionId, db])
+  const proc = await run('python3', ['-c', script, sessionId, sqliteReadOnlyUri(db)])
   if (proc.code !== 0) return []
   try {
     const data = JSON.parse(proc.stdout) as unknown
@@ -134,24 +146,80 @@ function linkedSessionId(user: string, selfId: string): string | null {
 
 type Proposal = { title: string | null; reason: string }
 
-function loadStamps(): Record<string, string> {
+let stampCache: Record<string, string> | null = null
+let storageReadable = true
+let stampLoad: Promise<Record<string, string>> | null = null
+let stampWrite: Promise<void> = Promise.resolve()
+
+function readLegacyStamps(): Record<string, string> {
   try {
-    const data = JSON.parse(readFileSync(STAMPS, 'utf8')) as Record<string, unknown>
-    const stamps: Record<string, string> = {}
-    for (const [id, title] of Object.entries(data)) {
-      if (typeof title === 'string' && title) stamps[id] = title
-    }
-    return stamps
+    return parseStamps(JSON.parse(readFileSync(LEGACY_STAMPS, 'utf8')))
   } catch {
     return {}
   }
 }
 
-function saveStamp(id: string, title: string): void {
-  const stamps = loadStamps()
-  stamps[id] = title
-  mkdirSync(path.dirname(STAMPS), { recursive: true })
-  writeFileSync(STAMPS, JSON.stringify(stamps))
+async function loadStamps(orca: OrcaWorkerApi): Promise<Record<string, string>> {
+  if (stampCache) return stampCache
+  if (!stampLoad) {
+    stampLoad = loadStampsOnce(orca).finally(() => {
+      stampLoad = null
+    })
+  }
+  return stampLoad
+}
+
+function dropLegacyStamps(orca: OrcaWorkerApi): void {
+  try {
+    unlinkSync(LEGACY_STAMPS)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ENOENT') {
+      orca.log(`stamp legacy remove failed: ${error instanceof Error ? error.message : error}`)
+    }
+  }
+}
+
+async function loadStampsOnce(orca: OrcaWorkerApi): Promise<Record<string, string>> {
+  let stored: Record<string, string> = {}
+  try {
+    stored = parseStamps(await orca.storage.get(STAMPS_KEY))
+  } catch (error) {
+    storageReadable = false
+    orca.log(`storage get failed: ${error instanceof Error ? error.message : error}`)
+    stampCache = readLegacyStamps()
+    return stampCache
+  }
+  const legacy = readLegacyStamps()
+  let stamps = stored
+  if (Object.keys(legacy).length > 0) {
+    let merged: Record<string, string> = {}
+    for (const [id, title] of Object.entries(legacy)) merged = rememberStamp(merged, id, title)
+    for (const [id, title] of Object.entries(stored)) merged = rememberStamp(merged, id, title)
+    stamps = merged
+    try {
+      if (JSON.stringify(merged) !== JSON.stringify(stored)) await orca.storage.set(STAMPS_KEY, merged)
+      dropLegacyStamps(orca)
+    } catch (error) {
+      orca.log(`stamp migrate failed: ${error instanceof Error ? error.message : error}`)
+    }
+  }
+  stampCache = stamps
+  return stamps
+}
+
+async function saveStamp(orca: OrcaWorkerApi, id: string, title: string): Promise<void> {
+  const run = stampWrite.then(async () => {
+    const stamps = rememberStamp(await loadStamps(orca), id, title)
+    stampCache = stamps
+    if (!storageReadable) return
+    await orca.storage.set(STAMPS_KEY, stamps)
+  })
+  stampWrite = run.then(
+    () => undefined,
+    () => undefined
+  )
+  await run
 }
 
 async function propose(input: {
@@ -196,7 +264,7 @@ async function stampRow(orca: OrcaWorkerApi, row: AgentRow): Promise<boolean> {
     const atMs = row.updatedAt || Date.now()
     // Antigravity keeps the turn in `working` after the reply, so `done` never arrives.
     if (row.state === 'working' && row.agent !== 'antigravity') return false
-    const remembered = loadStamps()[id]
+    const remembered = (await loadStamps(orca))[id]
     let decision = await propose({ title, user: '', assistant: '', atMs })
     if (decision.reason === 'formatted') return false
     // A clear hand edit is not our last stamp and is not a raw prompt.
@@ -223,7 +291,11 @@ async function stampRow(orca: OrcaWorkerApi, row: AgentRow): Promise<boolean> {
     if (!next || next === title) return false
     const wrote = await rename(row, next)
     if (wrote) {
-      saveStamp(id, next)
+      try {
+        await saveStamp(orca, id, next)
+      } catch (error) {
+        orca.log(`stamp memory failed ${id}: ${error instanceof Error ? error.message : error}`)
+      }
       orca.log(`stamped ${id} ${row.kind || ''} ${row.agent || ''} -> ${next}`)
     }
     return wrote

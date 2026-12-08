@@ -29,6 +29,24 @@ Local skill, no cloud API. Any client that loads a local `skills` directory can 
 
 ---
 
+## Orca plugin
+
+The directory plugin is separate from the local skill above. On Orca 1.4.279 or newer it renames a session when the turn finishes, including when Antigravity stays in `working`, to `MMDD | type | topic`.
+
+```bash
+orca plugin install iosrxwy/ChatStamp
+```
+
+Store page: <https://orca.dev/plugins/iosrxwy/ChatStamp>. Approve access once after install. The command “ChatStamp: 整理当前工作区” stamps only the active workspace, at most 40 sessions.
+
+Renames go through Orca’s CLI. `orca agent list` and `orca agent read` read the session, and `orca chat rename` sets the chat name. A terminal session also uses `orca terminal list` and `orca terminal rename`. The plugin does not write Grok `summary.json` or any other client’s session store.
+
+`orca agent read --limit 100` returns only the newest 100 entries. When the opening user message falls outside those 100, the plugin opens Orca’s private database `agent-session-domain.db` read-only and reads that session’s earliest user messages to build the title. The SQLite connection uses `mode=ro`, does not write, and does not create the file when it is missing. The file lives in Orca’s user-data directory: `ORCA_USER_DATA_PATH` when set, otherwise `~/Library/Application Support/orca` on macOS, `$XDG_CONFIG_HOME/orca` (or `~/.config/orca`) on Linux, and `%APPDATA%\orca` on Windows. This direct read goes away once a CLI or Host API can return opening messages.
+
+The last title this plugin wrote is stored in its own `storage:own` (key `stamps`) and is removed when the plugin is uninstalled. A record left at `~/.config/chat-stamp/orca-plugin-stamps.json` by 1.8.2 or earlier is copied into `storage:own` the first time the plugin reads its storage, and that old file is then deleted. The skill’s `~/.config/chat-stamp/config.json` stays.
+
+---
+
 ## One-line install
 
 Needs `git`, `python3` 3.9+, macOS or Linux.

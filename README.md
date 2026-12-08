@@ -29,6 +29,24 @@
 
 ---
 
+## Orca 插件
+
+目录插件和上面的本机 skill 是两条路。Orca 1.4.279 及以上，会话结束时把标题收成 `MMDD｜类型｜主题`。Antigravity 停在 `working` 时也会改。
+
+```bash
+orca plugin install iosrxwy/ChatStamp
+```
+
+商店页：<https://orca.dev/plugins/iosrxwy/ChatStamp>。安装后批准一次。命令「ChatStamp: 整理当前工作区」只整理当前工作区，最多 40 条。
+
+改名只用 Orca 官方 CLI。`orca agent list` 和 `orca agent read` 读会话，`orca chat rename` 改聊天名。终端会话再查 `orca terminal list`，用 `orca terminal rename` 改终端标题。不写 Grok 的 `summary.json`，也不写其它客户端的会话库。
+
+`orca agent read --limit 100` 只返回最新 100 条。开头的用户消息如果落在这 100 条之外，插件会只读打开本机 Orca 的私有数据库 `agent-session-domain.db`，取出该会话最早的几条用户消息来起标题。连接使用 SQLite 的 `mode=ro`，不会写入，文件不存在时也不会创建。库文件在 Orca 的用户数据目录里：先看环境变量 `ORCA_USER_DATA_PATH`，否则 macOS 是 `~/Library/Application Support/orca`，Linux 是 `$XDG_CONFIG_HOME/orca`（未设置时为 `~/.config/orca`），Windows 是 `%APPDATA%\orca`。等官方 CLI 或 Host API 能直接读到开头消息，会去掉这次直读。
+
+上次写入的标题记在本插件自己的存储 `storage:own`（键 `stamps`）。卸载插件时 Orca 会清掉它。1.8.2 及更早写在 `~/.config/chat-stamp/orca-plugin-stamps.json` 的记录，会在插件第一次读到存储时迁入 `storage:own`，然后删掉那个旧文件。技能用的 `~/.config/chat-stamp/config.json` 不动。
+
+---
+
 ## 一键安装
 
 需要：`git`、`python3` 3.9+、macOS 或 Linux。
