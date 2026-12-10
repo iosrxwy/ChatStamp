@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 from pathlib import Path
 
@@ -104,6 +105,57 @@ class ProposeTest(unittest.TestCase):
         )
         self.assertEqual(got["reason"], "wrapped")
         self.assertIn(" | fix | ", got["title"])
+
+
+
+class TimezoneFallbackTest(unittest.TestCase):
+    def test_shanghai_falls_back_to_fixed_offset_without_tzdata(self) -> None:
+        from datetime import timezone as tz_utc
+        from unittest import mock
+        from zoneinfo import ZoneInfoNotFoundError
+
+        with mock.patch.object(title, "ZoneInfo", side_effect=ZoneInfoNotFoundError("missing")):
+            tz = title._load_timezone("Asia/Shanghai")
+            self.assertEqual(tz.utcoffset(None).total_seconds(), 8 * 3600)
+            self.assertIs(title._load_timezone("UTC"), tz_utc.utc)
+            other = title._load_timezone("Europe/Berlin")
+            self.assertIsNotNone(other)
+
+    def test_propose_works_with_fallback_timezone(self) -> None:
+        from unittest import mock
+        from zoneinfo import ZoneInfoNotFoundError
+
+        with mock.patch.object(title, "ZoneInfo", side_effect=ZoneInfoNotFoundError("missing")):
+            got = title.propose(
+                {"title": "优化批次文字显示", "atMs": 1764288000000},
+                {"locale": "zh", "timezone": "Asia/Shanghai"},
+            )
+        self.assertEqual(got["reason"], "wrapped")
+        self.assertRegex(got["title"], r"^\d{4}｜优化｜批次文字显示$")
+
+
+class CliUtf8Test(unittest.TestCase):
+    def test_cli_round_trips_chinese_json_as_utf8(self) -> None:
+        import subprocess
+        import sys
+
+        payload = {"title": "优化批次文字显示", "atMs": 1764288000000}
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")
+        }
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "title.py")],
+            input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        data = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(data["reason"], "wrapped")
+        self.assertIn("批次文字显示", data["title"])
 
 
 if __name__ == "__main__":

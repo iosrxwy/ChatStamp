@@ -10,9 +10,9 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TYPES_ZH = ("功能", "设计", "修复", "优化", "发布", "探索", "文档", "研究")
 TYPES_EN = ("feat", "design", "fix", "perf", "release", "explore", "docs", "research")
@@ -52,12 +52,23 @@ def load_config() -> dict:
     data = {"locale": "zh", "timezone": "Asia/Shanghai"}
     if CONFIG.exists():
         try:
-            data.update(json.loads(CONFIG.read_text()))
+            data.update(json.loads(CONFIG.read_text(encoding="utf-8")))
         except (OSError, json.JSONDecodeError):
             pass
     if data.get("locale") not in ("zh", "en"):
         data["locale"] = "zh"
     return data
+
+
+def _load_timezone(name: str):
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        if name == "Asia/Shanghai":
+            return timezone(timedelta(hours=8))
+        if name in ("UTC", "Etc/UTC"):
+            return timezone.utc
+        return datetime.now().astimezone().tzinfo or timezone.utc
 
 
 def topic_has_cjk(text: str) -> bool:
@@ -219,7 +230,7 @@ def build(day: str, locale: str, typ: str, topic: str) -> str | None:
 def propose(payload: dict, cfg: dict | None = None) -> dict:
     cfg = cfg or load_config()
     locale = cfg["locale"]
-    tz = ZoneInfo(cfg.get("timezone") or "Asia/Shanghai")
+    tz = _load_timezone(cfg.get("timezone") or "Asia/Shanghai")
     at_ms = payload.get("atMs")
     if isinstance(at_ms, (int, float)) and at_ms > 0:
         day = datetime.fromtimestamp(at_ms / 1000, tz).strftime("%m%d")
@@ -258,6 +269,10 @@ def propose(payload: dict, cfg: dict | None = None) -> dict:
 
 
 def main() -> None:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     raw = sys.stdin.read()
     payload = json.loads(raw) if raw.strip() else {}
     json.dump(propose(payload), sys.stdout, ensure_ascii=False)

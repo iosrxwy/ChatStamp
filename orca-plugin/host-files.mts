@@ -81,3 +81,78 @@ export function rememberStamp(
   }
   return next
 }
+
+/** Orca GUI install ships the CLI inside resources/bin. Trusted workers run with
+ * cwd at the install dir and ELECTRON_RUN_AS_NODE set, so a bare `orca` resolves
+ * the GUI binary. Find the real CLI first; fall back to PATH lookup. */
+export function resolveOrcaCli(
+  env: Record<string, string | undefined>,
+  platform: string,
+  resourcesPath: string | undefined,
+  execPath: string | undefined,
+  exists: (filePath: string) => boolean
+): string {
+  const join = joiner(platform)
+  const override = env.ORCA_CLI_COMMAND?.trim()
+  if (override && exists(override)) return override
+  if (resourcesPath?.trim()) {
+    const binName = platform === 'win32' ? 'orca.exe' : 'orca'
+    const candidate = join.join(resourcesPath.trim(), 'bin', binName)
+    if (exists(candidate)) return candidate
+  }
+  if (execPath?.trim()) {
+    const dir = join.dirname(execPath.trim())
+    if (platform === 'win32') {
+      const candidate = join.join(dir, 'resources', 'bin', 'orca.exe')
+      if (exists(candidate)) return candidate
+    }
+    if (platform === 'darwin') {
+      const candidate = join.join(dir, '..', 'Resources', 'bin', 'orca')
+      if (exists(candidate)) return candidate
+    }
+  }
+  if (platform === 'darwin') {
+    const candidate = '/Applications/Orca.app/Contents/Resources/bin/orca'
+    if (exists(candidate)) return candidate
+  }
+  return platform === 'linux' ? 'orca-ide' : 'orca'
+}
+
+/** Child processes must not inherit Electron's node-mode flag or the caller's
+ * agent session tokens. Key match is case-insensitive for Windows env quirks. */
+const STRIPPED_ENV = new Set([
+  'ELECTRON_RUN_AS_NODE',
+  'ORCA_STRUCTURED_SESSION',
+  'ORCA_AGENT_SESSION_ID',
+  'ORCA_AGENT_SESSION_SPAWN_TOKEN',
+  'ORCA_SHARED_TOOL_PROCESS_PROVIDER',
+  'ORCA_AGENT_SESSION_TOOL_TOKEN',
+])
+
+export function childEnv(
+  env: Record<string, string | undefined>,
+  extra?: Record<string, string>
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (!STRIPPED_ENV.has(key.toUpperCase())) out[key] = value
+  }
+  if (extra) Object.assign(out, extra)
+  return out
+}
+
+/** A raw worktree id needs the id: prefix; selector strings pass through. */
+export function worktreeSelector(worktreeId: string | undefined | null): string | null {
+  const trimmed = (worktreeId || '').trim()
+  if (!trimmed) return null
+  if (/^(?:folder|id|path|name|branch|identity|issue):/.test(trimmed)) return trimmed
+  return `id:${trimmed}`
+}
+
+/** Windows `python3` is often the Store alias; `py -3` is the real launcher. */
+export function pythonCandidates(platform: string): readonly (readonly [string, readonly string[]])[] {
+  if (platform === 'win32') {
+    return [['py', ['-3']], ['python', []], ['python3', []]] as const
+  }
+  return [['python3', []], ['python', []]] as const
+}
