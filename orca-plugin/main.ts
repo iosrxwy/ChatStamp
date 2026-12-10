@@ -1,7 +1,7 @@
 // Orca transpiles this file on load. Titles come from orca-plugin/title.py.
 import { spawn } from 'node:child_process'
-import { readFileSync, unlinkSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, readFileSync, unlinkSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -9,10 +9,14 @@ import type { PluginEvents } from 'orca/host'
 import {
   OPENING_USER_SQL,
   STAMPS_KEY,
+  childEnv,
   parseStamps,
+  pythonCandidates,
   rememberStamp,
+  resolveOrcaCli,
   sessionDbPath,
   sqliteReadOnlyUri,
+  worktreeSelector,
 } from './host-files.mts'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
@@ -21,6 +25,14 @@ const TITLE_PY = path.join(ROOT, 'title.py')
 const LEGACY_STAMPS = path.join(homedir(), '.config', 'chat-stamp', 'orca-plugin-stamps.json')
 const DELAY_MS = 4000
 const MAX_STAMP = 40
+const ORCA_CLI = resolveOrcaCli(
+  process.env,
+  process.platform,
+  (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+  process.execPath,
+  existsSync
+)
+const PYTHON_UTF8_ENV = { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }
 
 type AgentRow = {
   orcaSessionId?: string
@@ -37,9 +49,19 @@ type TermRow = { handle?: string; tabId?: string; leafId?: string }
 const pending = new Map<string, ReturnType<typeof setTimeout>>()
 const inflight = new Set<string>()
 
-function run(cmd: string, args: string[], input?: string): Promise<{ code: number; stdout: string; stderr: string }> {
+type RunOptions = {
+  input?: string
+  cwd?: string
+  env?: Record<string, string | undefined>
+}
+
+function run(cmd: string, args: string[], options?: RunOptions): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(cmd, args, {
+      cwd: options?.cwd ?? tmpdir(),
+      env: options?.env ?? childEnv(process.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
     let stdout = ''
     let stderr = ''
     child.stdout.setEncoding('utf8')
@@ -56,9 +78,50 @@ function run(cmd: string, args: string[], input?: string): Promise<{ code: numbe
     child.on('close', (code) => {
       resolve({ code: code ?? 1, stdout, stderr })
     })
-    if (input) child.stdin.write(input)
+    child.stdin.on('error', () => {})
+    if (options?.input) child.stdin.write(options.input)
     child.stdin.end()
   })
+}
+
+function runOrca(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return run(ORCA_CLI, args)
+}
+
+let cachedPython: readonly [string, readonly string[]] | null = null
+let pythonProbe: Promise<readonly [string, readonly string[]] | null> | null = null
+
+async function probePython(): Promise<readonly [string, readonly string[]] | null> {
+  for (const [cmd, prefix] of pythonCandidates(process.platform)) {
+    const probe = await run(cmd, [...prefix, '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'], {
+      env: childEnv(process.env, PYTHON_UTF8_ENV),
+    })
+    if (probe.code === 0) {
+      cachedPython = [cmd, prefix]
+      return cachedPython
+    }
+  }
+  return null
+}
+
+async function resolvePython(): Promise<readonly [string, readonly string[]] | null> {
+  if (cachedPython) return cachedPython
+  if (!pythonProbe) {
+    pythonProbe = probePython().finally(() => {
+      pythonProbe = null
+    })
+  }
+  return pythonProbe
+}
+
+async function runPython(
+  args: string[],
+  input?: string
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const python = await resolvePython()
+  if (!python) return { code: 1, stdout: '', stderr: 'python 3.9+ not found' }
+  const [cmd, prefix] = python
+  return run(cmd, [...prefix, ...args], { input, env: childEnv(process.env, PYTHON_UTF8_ENV) })
 }
 
 function parseResult<T>(stdout: string): T | null {
@@ -71,16 +134,30 @@ function parseResult<T>(stdout: string): T | null {
   }
 }
 
+type WorktreeRow = { worktreeId?: string; isActive?: boolean }
+
+async function activeWorktreeSelector(): Promise<string | null> {
+  const proc = await runOrca(['worktree', 'ps', '--json'])
+  const result = parseResult<{ worktrees?: WorktreeRow[] }>(proc.stdout)
+  for (const row of result?.worktrees ?? []) {
+    if (row.isActive === true && row.worktreeId) return worktreeSelector(row.worktreeId)
+  }
+  return null
+}
+
 async function agentRows(activeOnly: boolean): Promise<AgentRow[]> {
   const args = ['agent', 'list', '--json']
-  if (activeOnly) args.splice(2, 0, '--worktree', 'active')
-  const proc = await run('orca', args)
+  if (activeOnly) {
+    const selector = (await activeWorktreeSelector()) ?? 'active'
+    args.splice(2, 0, '--worktree', selector)
+  }
+  const proc = await runOrca(args)
   const result = parseResult<{ agents?: AgentRow[] }>(proc.stdout)
   return result?.agents ?? []
 }
 
 async function terminalHandle(paneKey: string): Promise<string | null> {
-  const proc = await run('orca', ['terminal', 'list', '--json'])
+  const proc = await runOrca(['terminal', 'list', '--json'])
   const result = parseResult<{ terminals?: TermRow[] }>(proc.stdout)
   for (const term of result?.terminals ?? []) {
     if (term.tabId && term.leafId && `${term.tabId}:${term.leafId}` === paneKey && term.handle) {
@@ -98,7 +175,7 @@ function pickUser(texts: string[]): string {
 }
 
 async function transcript(sessionId: string): Promise<{ user: string; assistant: string }> {
-  const proc = await run('orca', ['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json'])
+  const proc = await runOrca(['agent', 'read', `orca_session_id:${sessionId}`, '--limit', '100', '--json'])
   const result = parseResult<{ entries?: { kind?: string; role?: string; text?: string }[] }>(proc.stdout)
   const users: string[] = []
   let assistant = ''
@@ -128,7 +205,7 @@ async function openingUsers(sessionId: string): Promise<string[]> {
     '        if isinstance(block, dict) and block.get("text"): out.append(block["text"])',
     'print(json.dumps(out, ensure_ascii=False))',
   ].join('\n')
-  const proc = await run('python3', ['-c', script, sessionId, sqliteReadOnlyUri(db)])
+  const proc = await runPython(['-c', script, sessionId, sqliteReadOnlyUri(db)])
   if (proc.code !== 0) return []
   try {
     const data = JSON.parse(proc.stdout) as unknown
@@ -229,7 +306,7 @@ async function propose(input: {
   atMs: number
   linkedTitle?: string
 }): Promise<Proposal> {
-  const proc = await run('python3', [TITLE_PY], JSON.stringify(input))
+  const proc = await runPython([TITLE_PY], JSON.stringify(input))
   if (proc.code !== 0) return { title: null, reason: 'error' }
   try {
     const data = JSON.parse(proc.stdout) as { title?: string | null; reason?: string }
@@ -243,12 +320,12 @@ async function rename(row: AgentRow, title: string): Promise<boolean> {
   const id = row.orcaSessionId
   if (!id) return false
   let ok = false
-  const chat = await run('orca', ['chat', 'rename', '--session', id, '--name', title, '--json'])
+  const chat = await runOrca(['chat', 'rename', '--session', id, '--name', title, '--json'])
   if (chat.code === 0) ok = true
   if (row.kind === 'terminal' && row.paneKey) {
     const handle = await terminalHandle(row.paneKey)
     if (handle) {
-      const term = await run('orca', ['terminal', 'rename', '--terminal', handle, '--title', title, '--json'])
+      const term = await runOrca(['terminal', 'rename', '--terminal', handle, '--title', title, '--json'])
       if (term.code === 0) ok = true
     }
   }
